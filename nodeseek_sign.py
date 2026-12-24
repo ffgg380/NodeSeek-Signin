@@ -3,6 +3,7 @@
 import base64
 import os
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -20,60 +21,32 @@ def _get_env_str(name: str, default: str = "") -> str:
 
 
 def _get_impersonate_candidates() -> list[str]:
-    """生成 curl_cffi impersonate 版本候选列表。
+    """生成有限的 curl_cffi impersonate 候选列表。
+
+    以前默认会依次尝试近 30 个指纹，403 或网络异常时可能把一次签到拖成
+    几十次请求。现在默认只尝试主指纹加少量兜底；如需自定义可用
+    NS_IMPERSONATE_FALLBACKS=chrome124,chrome131,safari180 配置，
+    最多保留 8 个候选，避免无界重试。
     """
     primary = _get_env_str("NS_IMPERSONATE", "")
-    defaults = [
-    # Chrome (Desktop)
-    "chrome99",
-    "chrome100",
-    "chrome101",
-    "chrome104",
-    "chrome107",
-    "chrome110",
-    "chrome116",
-    "chrome119",
-    "chrome120",
-    "chrome123",
-    "chrome124",
-    "chrome131",
-    "chrome133a",
-    "chrome136",
-
-    # Chrome (Android)
-    "chrome99_android",
-    "chrome131_android",
-
-    # Edge
-    "edge99",
-    "edge101",
-
-    # Safari
-    "safari153",
-    "safari155",
-    "safari170",
-    "safari172_ios",
-    "safari180",
-    "safari180_ios",
-    "safari184",
-    "safari184_ios",
-    "safari260",
-    "safari260_ios",
-
-    # Firefox / Tor
-    "firefox133",
-    "tor145",
-    ]
+    configured = _get_env_str("NS_IMPERSONATE_FALLBACKS", "")
+    if configured:
+        fallbacks = [v.strip() for v in configured.split(",") if v.strip()]
+    else:
+        fallbacks = ["chrome110", "chrome124", "chrome131", "safari180", "firefox133"]
 
     candidates: list[str] = []
-    for v in ([primary] if primary else []) + defaults:
+    for v in ([primary] if primary else []) + fallbacks:
         if v and v not in candidates:
             candidates.append(v)
+        if len(candidates) >= 8:
+            break
     return candidates
 
 
 IMPERSONATE_VERSION = _get_env_str("NS_IMPERSONATE", "chrome110")
 IMPERSONATE_CANDIDATES = _get_impersonate_candidates()
+_LAST_GOOD_IMPERSONATE = None
 
 # ---------------- 通知模块动态加载 ----------------
 hadsend = False
@@ -173,84 +146,134 @@ def save_cookie_to_github_secret(secret_name: str, cookie: str):
     print(f"GitHub Secret 更新失败: HTTP {response.status_code}")
     return False
 
-# ---------------- 青龙面板变量删除函数 ----------------
-def delete_ql_env(var_name: str):
-    """删除青龙面板中的指定环境变量"""
-    try:
-        print(f"查询要删除的环境变量: {var_name}")
-        env_result = QLAPI.getEnvs({"searchValue": var_name})
-        
-        env_ids = []
-        if env_result.get("code") == 200 and env_result.get("data"):
-            for env in env_result.get("data"):
-                if env.get("name") == var_name:
-                    env_ids.append(env.get("id"))
-        
-        if env_ids:
-            print(f"找到 {len(env_ids)} 个环境变量需要删除: {env_ids}")
-            delete_result = QLAPI.deleteEnvs({"ids": env_ids})
-            if delete_result.get("code") == 200:
-                print(f"成功删除环境变量: {var_name}")
-                return True
-            else:
-                print(f"删除环境变量失败: {delete_result}")
-                return False
-        else:
-            print(f"未找到环境变量: {var_name}")
-            return True
-    except (TurnstileSolverError, YesCaptchaSolverError) as e:
-        print(f"验证码解析错误: {e}")
-        return None
-    except Exception as e:
-        print(f"删除环境变量异常: {str(e)}")
-        return False
-
 # ---------------- 青龙面板变量更新函数 ----------------
+def _ql_api_base_url() -> str:
+    return _get_env_str("QL_URL", "http://localhost:5700").rstrip("/")
+
+
 def save_cookie_to_ql(var_name: str, cookie: str):
-    """保存Cookie到青龙面板环境变量"""
-    
+    """通过青龙 OpenAPI 保存 Cookie。
+
+    需要在青龙面板创建应用并配置 QL_CLIENT_ID / QL_CLIENT_SECRET，
+    QL_URL 默认 http://localhost:5700。未配置时返回 None（未启用回写），
+    不再调用仓库中不存在的 QLAPI 全局对象。
+    """
+    client_id = _get_env_str("QL_CLIENT_ID", "")
+    client_secret = os.getenv("QL_CLIENT_SECRET") or ""
+    if not client_id or not client_secret.strip():
+        print("未配置 QL_CLIENT_ID / QL_CLIENT_SECRET，跳过青龙 Cookie 回写")
+        return None
+
+    import requests as py_requests
+
+    base_url = _ql_api_base_url()
     try:
-        delete_result = delete_ql_env(var_name)
-        if not delete_result:
-            print("删除已有变量失败，但仍将尝试创建新变量")
-        
-        create_data = {
-            "envs": [
-                {
+        token_response = py_requests.get(
+            f"{base_url}/open/auth/token",
+            params={"client_id": client_id, "client_secret": client_secret},
+            timeout=10,
+        )
+        token_data = token_response.json()
+        token = ((token_data or {}).get("data") or {}).get("token")
+        if token_response.status_code != 200 or not token:
+            print(f"青龙 OpenAPI 鉴权失败: HTTP {token_response.status_code}")
+            return False
+
+        headers = {"Authorization": f"Bearer {token}"}
+        list_response = py_requests.get(
+            f"{base_url}/open/envs",
+            params={"searchValue": var_name},
+            headers=headers,
+            timeout=10,
+        )
+        list_data = list_response.json()
+        if list_response.status_code != 200 or (list_data or {}).get("code") != 200:
+            print(f"青龙环境变量查询失败: HTTP {list_response.status_code}")
+            return False
+
+        existing = [
+            env for env in ((list_data or {}).get("data") or [])
+            if isinstance(env, dict) and env.get("name") == var_name
+        ]
+        remarks = "NodeSeek签到自动更新"
+        if existing:
+            env_id = existing[0].get("id", existing[0].get("_id"))
+            response = py_requests.put(
+                f"{base_url}/open/envs",
+                json={
+                    "id": env_id,
                     "name": var_name,
                     "value": cookie,
-                    "remarks": "NodeSeek签到自动创建",
-                    "status": 2  # 启用状态
-                }
+                    "remarks": remarks,
+                },
+                headers=headers,
+                timeout=10,
+            )
+            # 清理同名重复变量，避免下次读到旧值；清理失败只警告。
+            duplicate_ids = [
+                env.get("id", env.get("_id")) for env in existing[1:]
             ]
-        }
-        
-        create_result = QLAPI.createEnv(create_data)
-        if create_result.get("code") == 200:
-            print(f"青龙面板环境变量 {var_name} 创建成功")
-            return True
+            duplicate_ids = [i for i in duplicate_ids if i is not None]
+            if duplicate_ids:
+                try:
+                    py_requests.delete(
+                        f"{base_url}/open/envs",
+                        json=duplicate_ids,
+                        headers=headers,
+                        timeout=10,
+                    )
+                except Exception:
+                    print("警告: 青龙同名重复变量清理失败")
         else:
-            print(f"青龙面板环境变量创建失败: {create_result}")
-            return False
+            response = py_requests.post(
+                f"{base_url}/open/envs",
+                json=[{"name": var_name, "value": cookie, "remarks": remarks}],
+                headers=headers,
+                timeout=10,
+            )
+
+        result = response.json()
+        if response.status_code == 200 and (result or {}).get("code") == 200:
+            print(f"青龙面板环境变量 {var_name} 保存成功")
+            return True
+        print(f"青龙面板环境变量保存失败: HTTP {response.status_code}")
+        return False
     except Exception as e:
-        print(f"青龙面板环境变量操作异常: {str(e)}")
+        # 异常文本可能包含带 client_secret 的请求 URL，只报告类型。
+        print(f"青龙面板环境变量操作异常: {type(e).__name__}")
         return False
 
 # ---------------- Docker Cookie 文件保存 ----------------
 COOKIE_FILE_PATH = "./cookie/NS_COOKIE.txt"
 
 def save_cookie_to_file(cookie_str: str):
-    """将Cookie保存到文件"""
+    """将 Cookie 原子写入文件，并限制为仅当前用户可读写。"""
+    directory = os.path.dirname(COOKIE_FILE_PATH) or "."
+    tmp_path = None
     try:
-        # 确保目录存在
-        os.makedirs(os.path.dirname(COOKIE_FILE_PATH), exist_ok=True)
-        with open(COOKIE_FILE_PATH, "w") as f:
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".NS_COOKIE.", dir=directory)
+        with os.fdopen(fd, "w") as f:
             f.write(cookie_str)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, COOKIE_FILE_PATH)
+        tmp_path = None
         print(f"Cookie 已成功保存到文件: {COOKIE_FILE_PATH}")
         return True
     except Exception as e:
-        print(f"保存Cookie到文件失败: {e}")
+        print(f"保存Cookie到文件失败: {type(e).__name__}: {e}")
         return False
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 # ---------------- 统一变量保存函数 ----------------
 def save_cookie(var_name: str, cookie: str):
@@ -279,12 +302,15 @@ def session_login(user, password, solver_type, api_base_url, client_key):
                 api_base_url=api_base_url or "https://api.yescaptcha.com",
                 client_key=client_key
             )
-        else:  # 默认使用 turnstile_solver
+        elif solver_type.lower() == "turnstile":
             print("正在使用 TurnstileSolver 解决验证码...")
             solver = TurnstileSolver(
                 api_base_url=api_base_url,
                 client_key=client_key
             )
+        else:
+            print(f"不支持的 SOLVER_TYPE: {solver_type!r}，可选 turnstile / yescaptcha")
+            return None
 
         token = solver.solve(
             url="https://www.nodeseek.com/signIn.html",
@@ -302,7 +328,11 @@ def session_login(user, password, solver_type, api_base_url, client_key):
     initial_impersonate = IMPERSONATE_VERSION
     session = requests.Session(impersonate=initial_impersonate)
     print(f"[INFO] 使用初始 impersonate: {initial_impersonate}")
-    session.get("https://www.nodeseek.com/signIn.html", timeout=25)
+    try:
+        session.get("https://www.nodeseek.com/signIn.html", timeout=25)
+    except Exception as e:
+        print(f"打开登录页失败: {type(e).__name__}: {e}")
+        return None
 
     data = {
         "username": user,
@@ -336,6 +366,9 @@ def session_login(user, password, solver_type, api_base_url, client_key):
         if resp_json.get("success"):
             cookies = session.cookies.get_dict()
             cookie_string = '; '.join([f"{k}={v}" for k, v in cookies.items()])
+            if not cookie_string:
+                print("登录接口返回成功，但未获得 Cookie")
+                return None
             return cookie_string
         else:
             print("登录失败:", resp_json.get("message"))
@@ -353,28 +386,44 @@ def _is_cloudflare_challenge(text: str) -> bool:
     return ("just a moment" in t) or ("cf-chl" in t) or ("challenge" in t and "cloudflare" in t)
 
 def _request_with_impersonate_fallback(method: str, url: str, *, headers: dict, json_data=None, timeout: int = 25):
+    """有限指纹兜底：记住上次成功指纹，超时不换指纹重复等待。"""
+    global _LAST_GOOD_IMPERSONATE
     last_resp = None
     last_err = None
-    # 优先尝试 IMPERSONATE_VERSION，然后尝试 IMPERSONATE_CANDIDATES（去重）
-    ordered_candidates = [IMPERSONATE_VERSION] + [v for v in IMPERSONATE_CANDIDATES if v != IMPERSONATE_VERSION]
+    ordered_candidates = []
+    for v in [_LAST_GOOD_IMPERSONATE, IMPERSONATE_VERSION] + IMPERSONATE_CANDIDATES:
+        if v and v not in ordered_candidates:
+            ordered_candidates.append(v)
+
     for ver in ordered_candidates:
         try:
-            resp = requests.request(method, url, headers=headers, json=json_data, impersonate=ver, timeout=timeout)
-            last_resp = resp
-            if resp.status_code != 403:
-                return resp, ver, None
-            # 403：如果是 Cloudflare 挑战页特征，则尝试下一个指纹版本继续重试
-            if _is_cloudflare_challenge(resp.text):
-                print(f"[WARN] 403 Cloudflare challenge (impersonate={ver})，尝试切换指纹...")
-                continue
-            # 非挑战页 403，直接返回响应
-            return resp, ver, None
+            resp = requests.request(
+                method, url, headers=headers, json=json_data,
+                impersonate=ver, timeout=timeout,
+            )
         except Exception as e:
             last_err = e
+            message = str(e).lower()
             print(f"[WARN] 请求异常 (impersonate={ver}): {e}")
+            if "timeout" in message or "timed out" in message:
+                return None, ver, e
             continue
-    # 所有候选都试过后返回最后一次响应或错误，并把最后尝试的指纹返回给调用方
-    return last_resp, (ordered_candidates[-1] if ordered_candidates else IMPERSONATE_VERSION), last_err
+
+        last_resp = resp
+        if resp.status_code != 403:
+            _LAST_GOOD_IMPERSONATE = ver
+            return resp, ver, None
+        if _is_cloudflare_challenge(resp.text):
+            print(f"[WARN] 403 Cloudflare challenge (impersonate={ver})，尝试切换指纹...")
+            continue
+        # 非挑战页 403 说明已到达服务端，记住该指纹，后续统计不再逐个重试。
+        _LAST_GOOD_IMPERSONATE = ver
+        return resp, ver, None
+
+    # 有 403 响应时优先报告 forbidden，不要被后续网络异常覆盖成 error。
+    if last_resp is not None:
+        return last_resp, ordered_candidates[-1], None
+    return None, (ordered_candidates[-1] if ordered_candidates else IMPERSONATE_VERSION), last_err
 
 def sign(ns_cookie, ns_random):
     if not ns_cookie:
@@ -436,118 +485,98 @@ def sign(ns_cookie, ns_random):
 
 # ---------------- 查询签到收益统计函数 ----------------
 def get_signin_stats(ns_cookie, days=30):
-    """查询前days天内的签到收益统计"""
+    """查询近 days 天签到收益；统计失败不影响签到结果。"""
     if not ns_cookie:
         return None, "无有效Cookie"
-    
-    if days <= 0:
-        days = 1
-    
+    try:
+        days = int(days)
+    except (TypeError, ValueError):
+        days = 30
+    days = min(max(days, 1), 90)
+
     headers = {
         'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 Edg/125.0.0.0",
         'origin': "https://www.nodeseek.com",
         'referer': "https://www.nodeseek.com/board",
         'Cookie': ns_cookie
     }
-    
+
     try:
-        # 使用UTC+8时区（上海时区）
         shanghai_tz = ZoneInfo("Asia/Shanghai")
         now_shanghai = datetime.now(shanghai_tz)
-        
-        # 计算查询开始时间：当前时间减去指定天数
         query_start_time = now_shanghai - timedelta(days=days)
-        
-        # 获取多页数据以确保覆盖指定天数内的所有数据
-        all_records = []
-        page = 1
-        
-        while page <= 20:  # 最多查询20页，防止无限循环
+        signin_records = []
+        seen_pages = set()
+
+        for page in range(1, 21):
             url = f"https://www.nodeseek.com/api/account/credit/page-{page}"
-            response, used_impersonate, req_err = _request_with_impersonate_fallback(
-                "GET", url, headers=headers, json_data=None, timeout=25
+            response, _used, req_err = _request_with_impersonate_fallback(
+                "GET", url, headers=headers, json_data=None, timeout=10
             )
             if req_err is not None:
                 return None, f"请求异常: {req_err}"
             if response is None:
                 return None, "请求失败：无响应"
-
-            data = response.json()
-
-            if not data.get("success") or not data.get("data"):
+            if response.status_code != 200:
+                return None, f"统计接口 HTTP {response.status_code}"
+            try:
+                data = response.json()
+            except Exception:
+                return None, "统计接口响应不是 JSON"
+            if not isinstance(data, dict) or not data.get("success"):
                 break
-
-            records = data.get("data", [])
-            if not records:
+            records = data.get("data") or []
+            if not isinstance(records, list) or not records:
                 break
+            # 接口异常时可能重复返回同一页；检测到重复就停止，避免重复计数。
+            page_signature = repr((records[0], records[-1], len(records)))
+            if page_signature in seen_pages:
+                break
+            seen_pages.add(page_signature)
 
-            # 检查最后一条记录的时间，如果超出查询范围就停止
-            last_record_time = datetime.fromisoformat(
-                records[-1][3].replace('Z', '+00:00'))
-            last_record_time_shanghai = last_record_time.astimezone(shanghai_tz)
-            if last_record_time_shanghai < query_start_time:
-                # 只添加在查询范围内的记录
-                for record in records:
+            page_oldest = None
+            for record in records:
+                try:
+                    amount, _balance, description, timestamp = record
                     record_time = datetime.fromisoformat(
-                        record[3].replace('Z', '+00:00'))
-                    record_time_shanghai = record_time.astimezone(shanghai_tz)
-                    if record_time_shanghai >= query_start_time:
-                        all_records.append(record)
-                break
-            else:
-                all_records.extend(records)
+                        str(timestamp).replace('Z', '+00:00')
+                    ).astimezone(shanghai_tz)
+                    amount_value = float(amount)
+                except (TypeError, ValueError):
+                    continue
+                if page_oldest is None or record_time < page_oldest:
+                    page_oldest = record_time
+                if (
+                    record_time >= query_start_time
+                    and "签到收益" in str(description)
+                    and "鸡腿" in str(description)
+                ):
+                    signin_records.append({
+                        'amount': amount_value,
+                        'date': record_time.strftime('%Y-%m-%d'),
+                        'description': str(description),
+                    })
 
-            page += 1
-            time.sleep(0.5)
-        
-        # 筛选指定天数内的签到收益记录
-        signin_records = []
-        for record in all_records:
-            amount, balance, description, timestamp = record
-            record_time = datetime.fromisoformat(
-                timestamp.replace('Z', '+00:00'))
-            record_time_shanghai = record_time.astimezone(shanghai_tz)
-            
-            # 只统计指定天数内的签到收益
-            if (record_time_shanghai >= query_start_time and
-                    "签到收益" in description and "鸡腿" in description):
-                signin_records.append({
-                    'amount': amount,
-                    'date': record_time_shanghai.strftime('%Y-%m-%d'),
-                    'description': description
-                })
-        
-        # 生成时间范围描述
-        period_desc = f"近{days}天"
-        if days == 1:
-            period_desc = "今天"
-        
-        if not signin_records:
-            return {
-                'total_amount': 0,
-                'average': 0,
-                'days_count': 0,
-                'records': [],
-                'period': period_desc,
-            }, f"查询成功，但没有找到{period_desc}的签到记录"
-        
-        # 统计数据
-        total_amount = sum(record['amount'] for record in signin_records)
+            if page_oldest is not None and page_oldest < query_start_time:
+                break
+            if page < 20:
+                time.sleep(0.5)
+
+        period_desc = "今天" if days == 1 else f"近{days}天"
+        total_amount = sum(r['amount'] for r in signin_records)
+        if float(total_amount).is_integer():
+            total_amount = int(total_amount)
         days_count = len(signin_records)
-        average = round(total_amount / days_count, 2) if days_count > 0 else 0
-        
         stats = {
             'total_amount': total_amount,
-            'average': average,
+            'average': round(total_amount / days_count, 2) if days_count else 0,
             'days_count': days_count,
             'records': signin_records,
-            'period': period_desc
+            'period': period_desc,
         }
-        
         return stats, "查询成功"
-        
     except Exception as e:
-        return None, f"查询异常: {str(e)}"
+        return None, f"查询异常: {type(e).__name__}: {e}"
 
 # ---------------- 显示签到统计信息 ----------------
 def print_signin_stats(stats, account_name):
@@ -571,14 +600,69 @@ def _notify(title, message):
         print(f"发送通知失败: {e}")
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    value = _get_env_str(name, "")
+    if not value:
+        return default
+    lowered = value.lower()
+    if lowered in ("true", "1", "yes", "on"):
+        return True
+    if lowered in ("false", "0", "no", "off"):
+        return False
+    print(f"{name} 配置无效: {value!r}，将使用 {str(default).lower()}")
+    return default
+
+
+def _parse_cookie_list(value: str) -> list[str]:
+    """按 & 或换行拆 Cookie，并保留中间空槽位以免账号错位。
+
+    例如 "cookie1&&cookie3" 表示第 2 个账号没有 Cookie，而不是把
+    cookie3 错配给第 2 个账号。末尾分隔符产生的空槽位会被去掉。
+    """
+    if not value or not value.strip():
+        return []
+    parts = [
+        part.strip()
+        for part in value.replace("\r", "\n").replace("\n", "&").split("&")
+    ]
+    while parts and not parts[-1]:
+        parts.pop()
+    return parts
+
+
+def _load_accounts() -> list[dict]:
+    """读取 USER/PASS 与 USER1..USER10/PASS1..PASS10，跳过编号空缺。
+
+    只要用户名或密码任一存在就保留该槽位；配置不完整会在需要重新登录时
+    明确报错，而不是静默把后面的账号提前、与 Cookie 错位。
+    """
+    accounts = []
+    pairs = [("USER", "PASS")] + [
+        (f"USER{index}", f"PASS{index}") for index in range(1, 11)
+    ]
+    for user_name, pass_name in pairs:
+        user = _get_env_str(user_name, "")
+        password = os.getenv(pass_name) or ""
+        if user or password.strip():
+            accounts.append({"user": user, "password": password})
+    return accounts
+
+
 def _report_success(display_user, msg, cookie):
     print(f"账号 {display_user} 签到成功: {msg}")
-    print("正在查询签到收益统计...")
-    stats, stats_msg = get_signin_stats(cookie, 30)
-    if stats:
-        print_signin_stats(stats, display_user)
-    else:
-        print(f"统计查询失败: {stats_msg}")
+    stats = None
+    if _env_bool("NS_STATS", True):
+        print("正在查询签到收益统计...")
+        try:
+            stats_days = int(_get_env_str("NS_STATS_DAYS", "30"))
+        except ValueError:
+            print("NS_STATS_DAYS 配置无效，将使用 30")
+            stats_days = 30
+        stats, stats_msg = get_signin_stats(cookie, stats_days)
+        if stats:
+            print_signin_stats(stats, display_user)
+        else:
+            print(f"统计查询失败: {stats_msg}")
 
     notification_msg = f"账号 {display_user} 签到成功：{msg}"
     if stats:
@@ -602,22 +686,7 @@ def main() -> int:
     env_type = detect_environment()
     print(f"当前运行环境: {env_type}")
 
-    accounts = []
-
-    user = _get_env_str("USER", "")
-    password = os.getenv("PASS") or ""
-    if user and password.strip():
-        accounts.append({"user": user, "password": password})
-
-    index = 1
-    while True:
-        user = _get_env_str(f"USER{index}", "")
-        password = os.getenv(f"PASS{index}") or ""
-        if user and password.strip():
-            accounts.append({"user": user, "password": password})
-            index += 1
-        else:
-            break
+    accounts = _load_accounts()
 
     all_cookies = ""
     if env_type == "docker":
@@ -634,14 +703,9 @@ def main() -> int:
     else:
         all_cookies = os.getenv("NS_COOKIE", "") or ""
 
-    # 文档约定同时支持 & 和换行分隔。
-    cookie_list = [
-        c.strip()
-        for c in all_cookies.replace("\r", "\n").replace("\n", "&").split("&")
-        if c.strip()
-    ]
-
-    print(f"共发现 {len(accounts)} 个账户配置，{len(cookie_list)} 个现有Cookie")
+    cookie_list = _parse_cookie_list(all_cookies)
+    cookie_count = sum(1 for c in cookie_list if c)
+    print(f"共发现 {len(accounts)} 个账户配置，{cookie_count} 个现有Cookie")
 
     max_count = max(len(accounts), len(cookie_list))
     if max_count == 0:
@@ -695,10 +759,17 @@ def main() -> int:
             failures.append(failure)
             continue
 
-        if not client_key or (solver_type != "yescaptcha" and not api_base_url):
+        api_url_valid = api_base_url.startswith(("http://", "https://"))
+        if (
+            solver_type not in ("turnstile", "yescaptcha")
+            or not client_key
+            or (solver_type == "turnstile" and not api_url_valid)
+            or (api_base_url and not api_url_valid)
+        ):
             failure = (
-                f"账号 {display_user} Cookie 已失效，但验证码服务配置不完整"
-                "（需要 CLIENTT_KEY，turnstile 模式还需要 API_BASE_URL），无法重新登录"
+                f"账号 {display_user} Cookie 已失效，但验证码服务配置无效"
+                "（SOLVER_TYPE 只能是 turnstile/yescaptcha，需要 CLIENTT_KEY，"
+                "API_BASE_URL 必须是 http/https 地址），无法重新登录"
             )
             print(failure)
             failures.append(failure)
@@ -728,24 +799,19 @@ def main() -> int:
 
     if cookies_updated:
         print("\n==== 处理完毕，保存更新后的Cookie ====")
-        if any(not c.strip() for c in cookie_list):
-            # 过滤空值后拼接会让账号与 Cookie 错位；宁可不保存并明确报错。
-            failure = "有账号的 Cookie 为空，为避免账号与 Cookie 错位，未保存更新后的 Cookie"
-            print(failure)
-            failures.append(failure)
-        else:
-            all_cookies_new = "&".join(c.strip() for c in cookie_list)
-            try:
-                saved = save_cookie("NS_COOKIE", all_cookies_new)
-            except Exception as e:
-                print(f"保存Cookie异常: {type(e).__name__}")
-                saved = False
-            if saved is False:
-                failures.append(
-                    "签到已完成，但新 Cookie 未能安全保存，下次运行可能需要重新登录"
-                )
-            elif saved is None:
-                print("Cookie 自动回写未启用；如需持久化，请配置安全的回写方式。")
+        # 保留空槽位拼接，下次解析时账号与 Cookie 仍一一对应。
+        all_cookies_new = "&".join(c.strip() for c in cookie_list)
+        try:
+            saved = save_cookie("NS_COOKIE", all_cookies_new)
+        except Exception as e:
+            print(f"保存Cookie异常: {type(e).__name__}")
+            saved = False
+        if saved is False:
+            failures.append(
+                "签到已完成，但新 Cookie 未能安全保存，下次运行可能需要重新登录"
+            )
+        elif saved is None:
+            print("Cookie 自动回写未启用；如需持久化，请配置安全的回写方式。")
 
     if failures:
         summary = "\n".join(failures)
