@@ -80,6 +80,7 @@ wrangler deploy
 | `user` | NodeSeek 用户名（多个用`&`分隔） | `user1&user2` |
 | `pass` | 密码（多个用`&`分隔，与user对应） | `pass1&pass2` |
 | `CAPTCHA_API_KEY` | 2captcha API密钥 | `abc123def456...` |
+| `CHECKIN_SECRET` | 手动触发 `/checkin` 的密钥；未配置时手动触发被禁用 | 一段随机长字符串 |
 
 #### 可选环境变量
 
@@ -141,8 +142,11 @@ ChatID: 123456789
 你可以通过 HTTP POST 请求手动触发签到：
 
 ```bash
-curl -X POST https://your-worker-name.your-subdomain.workers.dev/checkin
+curl -X POST https://your-worker-name.your-subdomain.workers.dev/checkin \
+  -H "x-checkin-secret: $CHECKIN_SECRET"
 ```
+
+不要把 `CHECKIN_SECRET` 写进公开仓库或分享给他人；没有正确密钥的请求会被拒绝。
 
 ## 工作原理
 
@@ -222,7 +226,7 @@ curl -X POST https://your-worker-name.your-subdomain.workers.dev/checkin
 **解决方法：**
 - 验证 Bot Token 和 Chat ID
 - 与 Bot 对话一次激活
-- 使用代理或第三方 API（不推荐）
+- 检查 Bot 是否已被用户启动；脚本只使用 Telegram 官方 API，不会把消息发给第三方代理
 
 ### 4. 定时任务未执行
 
