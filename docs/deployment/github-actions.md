@@ -1,45 +1,50 @@
+# GitHub Actions 部署
 
-## 1. 创建Personal Access Token
-为了实现自动更新Cookie功能，脚本需要使用GitHub Personal Access Token (PAT)将获取的新Cookie保存到仓库变量中。
-1. 登录您的GitHub账户
-2. 点击右上角头像 → 选择 "Settings"（设置）
-3. 滚动到页面底部 → 点击 "Developer settings"（开发者设置）
-4. 在左侧菜单选择 "Personal access tokens" → 点击 "Tokens (classic)"
-5. 点击 "Generate new token" → 选择 "Generate new token (classic)"
-6. 配置token：
-   - 名称：填写一个描述性名称，如 "NodeSeek签到脚本"
-   - 过期时间：根据需要选择（推荐90天或更长）
-   - 勾选权限：
-     - `repo` (完整的仓库访问权限)
-     - `workflow` (用于管理GitHub Actions)
-7. 点击页面底部的 "Generate token" 按钮
-8. **立即复制生成的token**，关闭页面后将无法再次查看
+## 安全说明
 
-### 2. 添加到仓库Secrets
+`NS_COOKIE` 是登录凭证，只能保存在 **Actions Secrets** 中，不能保存在 Actions Variables 中。Variables 是明文配置，不适合存放 Cookie、密码或 Token。
 
-1. 进入您的NodeSeek-Signin仓库
-2. 点击 "Settings" → "Secrets and variables" → "Actions"
-3. 点击 "New repository secret"
-4. 名称填写：`GH_PAT`
-5. 值填写：刚才复制的Personal Access Token
-6. 点击 "Add secret" 保存
+如果旧版本曾经把 `NS_COOKIE` 写进 Variables，请立即：
 
-完成以上设置后，签到脚本可以自动将有效的Cookie保存到GitHub仓库变量中，下次运行时直接使用，减少重复登录和验证码操作。
+1. 在 NodeSeek 重新登录，使旧 Cookie 失效；
+2. 删除仓库中的 `NS_COOKIE` Variable；
+3. 把新 Cookie 添加为同名 Secret；
+4. 如果旧 PAT 权限过大，撤销它并按下面方式重新创建。
 
-## 🔑 GitHub actions
-1. Fork 本仓库到自己的 GitHub 账号下
-2. 在仓库的 `Settings > Secrets and variables > Actions` 中添加以下必要配置：
+## 可选：自动把新 Cookie 写回 Secret
 
-| 变量名称 | 必要性 | 说明 |
-| :------: | :----: | :--- |
-| `NS_COOKIE` | **建议** | NodeSeek 论坛的用户 Cookie，可在浏览器开发者工具(F12)的网络请求中获取，多账号用`&`或换行符分隔 |
-| `USER`/`USER1` | 可选 | NodeSeek 论坛用户名，当 Cookie 失效时使用 |
-| `PASS`/`PASS1` | 可选 | NodeSeek 论坛密码 |
-| `TG_BOT_TOKEN` | 可选 | Telegram 机器人的 Token，用于通知签到结果 |
-| `TG_USER_ID` | 可选 | Telegram 用户 ID，用于接收通知 |
-| `TG_THREAD_ID` | 可选 | Telegram 超级群组话题 ID，用于在特定话题中发送通知 |
-| `GH_PAT` | 可选 | GitHub Personal Access Token，用于自动更新Cookie变量 |
+脚本可以在重新登录后，使用 GitHub 官方 sealed-box 加密方式把新 Cookie 写回 `NS_COOKIE` Secret。这个功能需要一个 PAT；不配置 `GH_PAT` 时不会自动回写，但签到本身仍可运行。
 
-> **注意**：若仅设置 Cookie 但未配置验证码服务，当 Cookie 过期后无法自动登录获取新 Cookie。
-> 
-> **注意**：基本的 `USER` 和 `PASS` 变量也会被识别，系统会自动检测所有设置的账号，并依次执行签到操作。
+请创建 **fine-grained personal access token**：
+
+1. 打开 GitHub 的 Developer settings → Personal access tokens → Fine-grained tokens；
+2. Repository access 只选择本仓库；
+3. 只授予更新 Actions Secrets 所需的 Secrets 读写权限；
+4. 设置合理的过期时间；
+5. 不要授予完整的 `repo`、`workflow` 或 Contents 写权限。
+
+然后把 Token 保存为仓库 Secret：
+
+- 名称：`GH_PAT`
+- 值：刚创建的 fine-grained PAT
+
+## 添加仓库 Secrets
+
+进入仓库的 **Settings → Secrets and variables → Actions → Secrets**，添加需要的配置：
+
+| Secret 名称 | 必要性 | 说明 |
+| --- | --- | --- |
+| `NS_COOKIE` | 建议 | NodeSeek Cookie，多账号用 `&` 或换行分隔。必须放在 Secrets，不能放在 Variables |
+| `USER` / `PASS` | 可选 | 未编号账号；Cookie 明确失效时用于重新登录 |
+| `USER1` / `PASS1` … `USER5` / `PASS5` | 可选 | 编号账号，与 Cookie 列表按顺序对应 |
+| `SOLVER_TYPE` | 条件必填 | `turnstile` 或 `yescaptcha` |
+| `API_BASE_URL` | 条件必填 | 自建验证码服务或 YesCaptcha API 地址 |
+| `CLIENTT_KEY` | 条件必填 | 验证码服务密钥；也兼容 `CLIENT_KEY` |
+| `GH_PAT` | 可选 | 仅用于把新 Cookie 加密写回 `NS_COOKIE` Secret |
+| `TG_BOT_TOKEN` | 可选 | Telegram Bot Token |
+| `TG_USER_ID` | 可选 | Telegram 用户或群组 ID |
+| `TG_THREAD_ID` | 可选 | Telegram 超级群组话题 ID |
+
+> 只有明确判断 Cookie 失效时，脚本才会使用账号密码重新登录。403、网络错误、限流和服务端错误不会触发验证码登录。
+
+> 普通 push 不会触发真实签到。签到只由定时任务或手动运行 Workflow 触发；任一账号失败时，Workflow 会显示为失败。
