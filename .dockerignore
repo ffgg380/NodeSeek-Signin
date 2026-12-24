@@ -3,6 +3,13 @@
 .venv
 __pycache__/
 *.pyc
+.env
+cookie/
+tests/
+docs/
 .dockerignore
 Dockerfile
 README.md
+CLOUDFLARE_WORKER_README.md
+nodeseek-cloudflare-worker.js
+test_run.py
