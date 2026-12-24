@@ -14,7 +14,33 @@ from email.mime.text import MIMEText
 from email.header import Header
 from email.utils import formataddr
 
-import requests
+import requests as _requests
+
+
+class _RequestsWithTimeout:
+    """给所有通知 HTTP 请求加默认超时，避免单个渠道无限挂起。"""
+
+    def __init__(self, module, timeout=10):
+        self._module = module
+        self._timeout = timeout
+
+    def get(self, *args, **kwargs):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._module.get(*args, **kwargs)
+
+    def post(self, *args, **kwargs):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._module.post(*args, **kwargs)
+
+    def request(self, *args, **kwargs):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._module.request(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+
+requests = _RequestsWithTimeout(_requests)
 
 # 原先的 print 函数和主线程的锁
 _print = print
@@ -679,9 +705,9 @@ def smtp(title: str, content: str) -> None:
 
     try:
         smtp_server = (
-            smtplib.SMTP_SSL(push_config.get("SMTP_SERVER"))
+            smtplib.SMTP_SSL(push_config.get("SMTP_SERVER"), timeout=10)
             if push_config.get("SMTP_SSL") == "true"
-            else smtplib.SMTP(push_config.get("SMTP_SERVER"))
+            else smtplib.SMTP(push_config.get("SMTP_SERVER"), timeout=10)
         )
         smtp_server.login(
             push_config.get("SMTP_EMAIL"), push_config.get("SMTP_PASSWORD")
@@ -963,11 +989,17 @@ def send(title: str, content: str, ignore_default_config: bool = False, **kwargs
 
     notify_function = add_notify_function()
     ts = [
-        threading.Thread(target=mode, args=(title, content), name=mode.__name__)
+        threading.Thread(
+            target=mode, args=(title, content), name=mode.__name__, daemon=True
+        )
         for mode in notify_function
     ]
-    [t.start() for t in ts]
-    [t.join() for t in ts]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=15)
+        if t.is_alive():
+            print(f"通知渠道 {t.name} 超时，已跳过等待")
 
 
 def main():
