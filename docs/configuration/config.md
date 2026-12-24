@@ -10,7 +10,7 @@
 | --- | --- | --- | --- | --- |
 | `NS_COOKIE` | 建议 | - | 直接使用已有 Cookie 执行签到，支持 `&` 或换行分隔多个账户 | Docker 环境下若设置 `IN_DOCKER=true`，脚本会将最新 Cookie 写入 `cookie/NS_COOKIE.txt` 并从该文件读取 |
 | `USER` / `PASS` | 可选 | - | 未编号账号的用户名/密码 | 若 `NS_COOKIE` 失效将尝试登录获取新 Cookie |
-| `USER1` / `PASS1` 以及 `USER2` / `PASS2` … | 可选 | - | 按序号声明多个账号密码 | 序号从 1 递增；一旦设置将与 `NS_COOKIE` 列表按索引对应 |
+| `USER1` / `PASS1` … `USER10` / `PASS10` | 可选 | - | 按序号声明多个账号密码 | 与 `NS_COOKIE` 列表按顺序对应；编号空缺会被跳过，Cookie 中间空槽位（如 `cookie1&&cookie3`）会保留以免错位 |
 
 > ✅ **最小可用集**：至少提供 `NS_COOKIE`，或为每个账号准备对应的 `USERn`/`PASSn` 与验证码服务配置。
 
@@ -28,8 +28,12 @@
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `NS_RANDOM` | `true` | 传递给签到接口的 `random` 参数，用于保持请求随机性；可改为 `false` 进行调试 |
-| `RUN_AT` | `08:00-10:59` | `scheduler.py` 读取的定时配置。支持固定时间（`HH:MM`）或时间范围（`HH:MM-HH:MM`，将在区间内随机挑选） |
+| `NS_RANDOM` | `true` | 传递给签到接口的 `random` 参数，控制是否随机鸡腿；只能填 `true` / `false` |
+| `NS_STATS` / `NS_STATS_DAYS` | `true` / `30` | 是否在签到成功后查询收益统计及统计天数（1–90）；关闭可减少请求 |
+| `NS_IMPERSONATE` / `NS_IMPERSONATE_FALLBACKS` | `chrome110` / 内置少量兜底 | 浏览器指纹主版本与逗号分隔的兜底列表；最多尝试 8 个，并记住上次成功指纹 |
+| `RUN_AT` | `08:00-10:59` | `scheduler.py` 定时配置。支持固定时间或随机范围，可跨午夜（如 `23:00-01:00`）；无效值回退默认。固定时间后 30 分钟内启动会补跑，范围窗口内启动会在剩余窗口随机执行 |
+| `CHECKIN_TIMEOUT_SECONDS` | `1200` | Docker 调度器等待单次签到子进程的超时秒数（60–7200） |
+| `QL_URL` / `QL_CLIENT_ID` / `QL_CLIENT_SECRET` | `http://localhost:5700` / - / - | 青龙 OpenAPI Cookie 回写配置；未配置 client id/secret 时不回写 |
 | `IN_DOCKER` | 未设置 | 设为 `true` 时视为容器环境，Cookie 会写入/读取 `cookie/NS_COOKIE.txt`；用于 Docker Compose 场景 |
 
 ## 4. GitHub / CI 集成
@@ -68,7 +72,7 @@
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `CONSOLE` | `false` | 设置为 `true` 时只输出到控制台，不走第三方渠道 |
-| `HITOKOTO` | `True` | 是否在通知末尾追加一句「一言」名句 |
+| `HITOKOTO` | `False` | 是否在通知末尾追加「一言」；默认关闭，避免第三方请求拖慢或阻断通知 |
 | `SKIP_PUSH_TITLE` | 未设置 | 多个标题用回车分隔，匹配到的标题会跳过推送 |
 
 ## 6. 部署场景推荐组合
@@ -82,7 +86,7 @@
 ## 7. 调试与排障建议
 
 1. 利用 `.env.example` 复制生成 `.env`，逐项填值，便于与仓库更新保持同步。
-2. 本地调试可运行 `python test_run.py` 验证配置是否生效；Docker/青龙请先确认 `RUN_AT` 是否在可接受的时段内。
+2. 只验证代码逻辑请运行 `python -m unittest discover -s tests -v`；`python test_run.py` 会真实登录/签到并可能消耗验证码服务。
 3. 如果启用了账号密码但依然无法自动登录，请确认 `SOLVER_TYPE`、`API_BASE_URL`、`CLIENTT_KEY` 是否匹配对应的验证码服务。
 4. 若通知未触发，可在同一个 shell 中临时导出变量后执行 `python notify.py` 做自检。
 
