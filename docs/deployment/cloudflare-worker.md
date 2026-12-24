@@ -88,6 +88,7 @@ wrangler deploy
 |--------|------|--------|
 | `CAPTCHA_API_URL` | 2captcha API地址 | `https://api.2captcha.com` |
 | `NS_COOKIE` | 已有的Cookie（可选，多个用`&`分隔） | - |
+| `NS_RANDOM` | 是否随机鸡腿，`true` / `false` | `true` |
 | `BotToken` | Telegram Bot Token | - |
 | `ChatID` | Telegram Chat ID | - |
 
