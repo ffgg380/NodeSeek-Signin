@@ -33,7 +33,7 @@ def print(text, *args, **kw):
 # 通知服务
 # fmt: off
 push_config = {
-    'HITOKOTO': True,                  # 启用一言（随机句子）
+    'HITOKOTO': False,                 # 默认关闭一言，避免第三方请求拖慢或阻断通知
 
     'BARK_PUSH': '',                    # bark IP 或设备码，例：https://api.day.app/DxHcxxxxxRxxxxxxcm/
     'BARK_ARCHIVE': '',                 # bark 推送是否存档
@@ -867,7 +867,7 @@ def one() -> str:
     :return:
     """
     url = "https://v1.hitokoto.cn/"
-    res = requests.get(url).json()
+    res = requests.get(url, timeout=5).json()
     return res["hitokoto"] + "    ----" + res["from"]
 
 
@@ -955,7 +955,11 @@ def send(title: str, content: str, ignore_default_config: bool = False, **kwargs
             return
 
     hitokoto = push_config.get("HITOKOTO")
-    content += "\n\n" + one() if hitokoto else ""
+    if hitokoto and str(hitokoto).lower() not in ("false", "0", "no"):
+        try:
+            content += "\n\n" + one()
+        except Exception as e:
+            print(f"获取一言失败，继续发送通知: {e}")
 
     notify_function = add_notify_function()
     ts = [

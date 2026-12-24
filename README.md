@@ -52,7 +52,7 @@
 - **账户与 Cookie**：全量变量说明见 [`config.md`](docs/configuration/config.md)。支持 `NS_COOKIE` 多账号或 `USERn/PASSn` 自动登录，两者可共存。
 - **验证码方案**：[`solutions.md`](docs/configuration/solutions.md) 对比 CloudFreed、自建接口与 YesCaptcha，并列出必填变量。
 - **通知渠道**：`notify.py` 中的 `push_config` 覆盖 Telegram、Bark、PushPlus、企业微信、邮件等渠道，对应变量也收录在环境变量手册。
-- **GitHub PAT & 自动回写**：如需在 Actions 中自动更新仓库变量 `NS_COOKIE`，请在设置中添加 `GH_PAT`，具体操作步骤详见 GitHub Actions 文档。
+- **GitHub PAT & 自动回写**：如需在 Actions 中把新 Cookie 加密写回 Secret `NS_COOKIE`，请按 GitHub Actions 文档添加只限本仓库、仅授予 Secrets 写权限的 fine-grained PAT。Cookie 禁止写入明文 Variables。
 | `NS_COOKIE` | 建议 | - | NodeSeek 论坛的用户 Cookie，多账号使用`&`或换行符分隔 |
 | `USER1`、`USER2`... | 可选 | - | NodeSeek 论坛用户名，当 Cookie 失效时使用 |
 | `PASS1`、`PASS2`... | 可选 | - | NodeSeek 论坛密码 |
@@ -61,7 +61,7 @@
 | `SOLVER_TYPE` | 可选 | turnstile | 验证码解决方案（turnstile/yescaptcha） |
 | `API_BASE_URL` | 条件必需 | - | CloudFreed 服务地址，当 SOLVER_TYPE=turnstile 时必填 |
 | `CLIENTT_KEY` | 必需 | - | 验证码服务客户端密钥 |
-| `GH_PAT` | 可选 | - | GitHub Personal Access Token，用于自动更新Cookie变量 |
+| `GH_PAT` | 可选 | - | 只限本仓库的 fine-grained PAT，用于把新 Cookie 加密写回 Secret |
 | 各类通知变量 | 可选 | - | 支持多种推送通知平台配置 |
 
 ## ⚠️ 免责声明
