@@ -1,22 +1,26 @@
 name: nodeseek鸡腿签到
 
 on:
-  push:
-    branches:
-      - main
-
   schedule:
     - cron: '00 16 * * *'  # 北京时间 00:00 (UTC+8)
 
   workflow_dispatch:
 
+# 默认只读；保活任务单独申请写权限。
 permissions:
-  contents: write
-  actions: write
+  contents: read
+
+# 定时与手动触发不要同时运行，避免 Cookie 回写互相覆盖。
+concurrency:
+  group: nodeseek-signin
+  cancel-in-progress: false
 
 jobs:
   run-nodeseek-sign:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
 
     steps:
       - name: 检出代码仓库
@@ -29,7 +33,10 @@ jobs:
 
       - name: 安装依赖包
         run: |
-          pip install curl_cffi requests --upgrade
+          python -m pip install --upgrade pip
+          # PyNaCl 只在 Actions 中用于加密写回 Cookie Secret，不加入通用 requirements，
+          # 避免 Docker/青龙等不需要该功能的部署多装一个原生依赖。
+          python -m pip install -r requirements.txt "PyNaCl>=1.5,<2"
 
       - name: 运行签到脚本
         env:
@@ -49,8 +56,8 @@ jobs:
           USER5: ${{ secrets.USER5 }}
           PASS5: ${{ secrets.PASS5 }}
 
-          # Cookie配置
-          NS_COOKIE: ${{ vars.NS_COOKIE || secrets.NS_COOKIE }}
+          # Cookie 是登录凭证，只能放在 Secrets，不能放在 Variables。
+          NS_COOKIE: ${{ secrets.NS_COOKIE }}
           NS_RANDOM: ${{ secrets.NS_RANDOM }}
 
           # 验证码配置
@@ -58,7 +65,8 @@ jobs:
           API_BASE_URL: ${{ secrets.API_BASE_URL }}
           CLIENTT_KEY: ${{ secrets.CLIENTT_KEY }}
 
-          # GitHub API配置
+          # 可选：仅用于把刷新后的 Cookie 加密写回 Actions Secret。
+          # 请使用只限本仓库、仅授予 Secrets 写权限的 fine-grained PAT。
           GH_PAT: ${{ secrets.GH_PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
 
@@ -72,22 +80,45 @@ jobs:
 
         run: python nodeseek_sign.py
 
-      # 每月自动产生一次 commit，避免仓库长期无活动
-      - name: 保持仓库活跃
-        if: ${{ always() && github.event_name == 'schedule' }}
-        run: |
-          DAY=$(date -u +%d)
+  # 每月自动产生一次 commit，避免仓库长期无活动。
+  # 与签到任务分离，只有这个任务有 contents: write。
+  keepalive:
+    if: ${{ always() && github.event_name == 'schedule' }}
+    needs: run-nodeseek-sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
 
-          if [ "$DAY" != "01" ]; then
+    steps:
+      - name: 检查保活日期
+        id: keepalive-date
+        run: |
+          if [ "$(date -u +%d)" = "01" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
             echo "今天不是每月保活日期，跳过。"
-            exit 0
           fi
 
+      - name: 检出代码仓库
+        if: steps.keepalive-date.outputs.should_run == 'true'
+        uses: actions/checkout@v7
+
+      - name: 保持仓库活跃
+        if: steps.keepalive-date.outputs.should_run == 'true'
+        run: |
           echo "Keep alive: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" > .github/keepalive
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git add .github/keepalive
+          if git diff --cached --quiet; then
+            echo "保活文件没有变化，跳过提交。"
+            exit 0
+          fi
+
           git commit -m "chore: keep repository active"
-          git push
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
