@@ -35,6 +35,9 @@ class YesCaptchaSolver:
             timeout: 请求超时时间(秒)
             advanced: 是否使用高级解析模式(M1)
         """
+        if not client_key or not str(client_key).strip():
+            raise YesCaptchaSolverError("未配置 CLIENTT_KEY")
+        api_base_url = str(api_base_url or "https://api.yescaptcha.com").strip().rstrip("/")
         self.api_base_url = api_base_url
         self.create_task_url = f"{api_base_url}/createTask"
         self.get_result_url = f"{api_base_url}/getTaskResult"
@@ -79,7 +82,7 @@ class YesCaptchaSolver:
             raise YesCaptchaSolverError("获取验证码结果失败")
             
         if verbose:
-            print(f"验证码解决成功: {token[:30]}...{token[-10:] if len(token) > 30 else ''}")
+            print("验证码解决成功")
             
         return token
         
