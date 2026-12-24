@@ -10,4 +10,4 @@ services:
       - .env
     volumes:
       - ./cookie:/app/cookie
-    restart: always
+    restart: unless-stopped
