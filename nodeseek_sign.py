@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 
+import base64
 import os
+import sys
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -108,41 +110,68 @@ def detect_environment():
     else:
         return "unknown"
 
-# ---------------- GitHub 变量写入函数 ----------------
-def save_cookie_to_github_var(var_name: str, cookie: str):
+# ---------------- GitHub Secret 写入函数 ----------------
+def save_cookie_to_github_secret(secret_name: str, cookie: str):
+    # Cookie 是登录凭证，绝不能写入 GitHub Actions Variables（明文变量）。
+    # 这里使用 GitHub 官方 sealed-box 方式加密后写入 Actions Secret。
+    # GH_PAT 应为只限本仓库、仅授予 Secrets 写权限的 fine-grained PAT。
+    # 返回 True=已保存，False=尝试保存但失败，None=未启用自动回写。
     import requests as py_requests
+
     token = os.environ.get("GH_PAT")
     repo = os.environ.get("GITHUB_REPOSITORY")
     if not token or not repo:
-        print("GH_PAT 或 GITHUB_REPOSITORY 未设置，跳过GitHub变量更新")
+        print("未配置 GH_PAT 或 GITHUB_REPOSITORY，跳过 Cookie 自动回写；新 Cookie 不会被保存")
+        return None
+
+    try:
+        from nacl import encoding, public
+    except ImportError:
+        print("未安装 PyNaCl，无法加密写回 GitHub Secret；新 Cookie 不会被保存")
         return False
 
     headers = {
         "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json"
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
     }
 
-    url_check = f"https://api.github.com/repos/{repo}/actions/variables/{var_name}"
-    url_create = f"https://api.github.com/repos/{repo}/actions/variables"
-
-    data = {"name": var_name, "value": cookie}
-
-    response = py_requests.patch(url_check, headers=headers, json=data)
-    if response.status_code == 204:
-        print(f"GitHub: {var_name} 更新成功")
-        return True
-    elif response.status_code == 404:
-        print(f"GitHub: {var_name} 不存在，尝试创建...")
-        response = py_requests.post(url_create, headers=headers, json=data)
-        if response.status_code == 201:
-            print(f"GitHub: {var_name} 创建成功")
-            return True
-        else:
-            print(f"GitHub创建失败: {response.status_code}, {response.text}")
+    try:
+        key_response = py_requests.get(
+            f"https://api.github.com/repos/{repo}/actions/secrets/public-key",
+            headers=headers,
+            timeout=15,
+        )
+        if key_response.status_code != 200:
+            print(f"GitHub Secret 公钥获取失败: HTTP {key_response.status_code}")
             return False
-    else:
-        print(f"GitHub设置失败: {response.status_code}, {response.text}")
+
+        key_data = key_response.json()
+        public_key = public.PublicKey(
+            key_data["key"].encode("utf-8"), encoding.Base64Encoder()
+        )
+        encrypted = public.SealedBox(public_key).encrypt(cookie.encode("utf-8"))
+        payload = {
+            "encrypted_value": base64.b64encode(encrypted).decode("utf-8"),
+            "key_id": key_data["key_id"],
+        }
+        response = py_requests.put(
+            f"https://api.github.com/repos/{repo}/actions/secrets/{secret_name}",
+            headers=headers,
+            json=payload,
+            timeout=15,
+        )
+    except Exception as e:
+        # 只报告异常类型，避免把请求细节或凭证带进日志。
+        print(f"GitHub Secret 更新异常: {type(e).__name__}")
         return False
+
+    if response.status_code in (201, 204):
+        print(f"GitHub Secret {secret_name} 更新成功，将在下次运行生效")
+        return True
+
+    print(f"GitHub Secret 更新失败: HTTP {response.status_code}")
+    return False
 
 # ---------------- 青龙面板变量删除函数 ----------------
 def delete_ql_env(var_name: str):
@@ -235,11 +264,11 @@ def save_cookie(var_name: str, cookie: str):
         print("检测到青龙环境，保存变量到青龙面板...")
         return save_cookie_to_ql(var_name, cookie)
     elif env_type == "github":
-        print("检测到GitHub环境，保存变量到GitHub Actions...")
-        return save_cookie_to_github_var(var_name, cookie)
+        print("检测到GitHub环境，加密保存 Cookie 到 GitHub Actions Secret...")
+        return save_cookie_to_github_secret(var_name, cookie)
     else:
-        print("未检测到支持的环境，跳过变量保存")
-        return False
+        print("未检测到支持的 Cookie 持久化环境，跳过保存")
+        return None
 
 # ---------------- 登录逻辑 ----------------
 def session_login(user, password, solver_type, api_base_url, client_key):
@@ -260,7 +289,7 @@ def session_login(user, password, solver_type, api_base_url, client_key):
         token = solver.solve(
             url="https://www.nodeseek.com/signIn.html",
             sitekey="0x4AAAAAAAaNy7leGjewpVyR",
-            verbose=True
+            verbose=False
         )
         if not token:
             print("验证码解析失败")
@@ -273,7 +302,7 @@ def session_login(user, password, solver_type, api_base_url, client_key):
     initial_impersonate = IMPERSONATE_VERSION
     session = requests.Session(impersonate=initial_impersonate)
     print(f"[INFO] 使用初始 impersonate: {initial_impersonate}")
-    session.get("https://www.nodeseek.com/signIn.html")
+    session.get("https://www.nodeseek.com/signIn.html", timeout=25)
 
     data = {
         "username": user,
@@ -295,8 +324,15 @@ def session_login(user, password, solver_type, api_base_url, client_key):
         'Content-Type': "application/json"
     }
     try:
-        response = session.post("https://www.nodeseek.com/api/account/signIn", json=data, headers=headers)
-        resp_json = response.json()
+        response = session.post("https://www.nodeseek.com/api/account/signIn", json=data, headers=headers, timeout=25)
+        try:
+            resp_json = response.json()
+        except Exception:
+            print(f"登录响应不是 JSON (HTTP {response.status_code})")
+            return None
+        if not isinstance(resp_json, dict):
+            print("登录响应格式异常")
+            return None
         if resp_json.get("success"):
             cookies = session.cookies.get_dict()
             cookie_string = '; '.join([f"{k}={v}" for k, v in cookies.items()])
@@ -343,7 +379,7 @@ def _request_with_impersonate_fallback(method: str, url: str, *, headers: dict, 
 def sign(ns_cookie, ns_random):
     if not ns_cookie:
         return "invalid", "无有效Cookie"
-        
+
     headers = {
         'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 Edg/125.0.0.0",
         'origin': "https://www.nodeseek.com",
@@ -361,19 +397,40 @@ def sign(ns_cookie, ns_random):
         if response is None:
             return "error", "请求失败：无响应"
         if response.status_code == 403:
-            # 仍然被拦截
             if _is_cloudflare_challenge(response.text):
                 return "forbidden", f"403 Cloudflare challenge (最后尝试 impersonate={used_impersonate})"
             return "forbidden", f"403 Forbidden (impersonate={used_impersonate})"
-        data = response.json()
-        msg = data.get("message", "")
-        if "鸡腿" in msg or data.get("success"):
-            return "success", msg
-        elif "已完成签到" in msg:
+        if response.status_code in (401, 404):
+            return "invalid", f"HTTP {response.status_code}，Cookie 可能已失效"
+        if response.status_code == 429 or response.status_code >= 500:
+            return "error", f"HTTP {response.status_code}，服务端错误或请求被限流"
+
+        try:
+            data = response.json()
+        except Exception:
+            result = "error" if response.status_code >= 400 else "fail"
+            return result, f"响应不是 JSON (HTTP {response.status_code})"
+        if not isinstance(data, dict):
+            return "fail", "响应格式异常"
+
+        msg = str(data.get("message", "") or "")
+        # “已签到”必须先于成功判断，避免把重复签到误报成新签到。
+        if "已完成签到" in msg or "已经签到" in msg:
             return "already", msg
-        elif data.get("status") == 404:
-            return "invalid", msg
-        return "fail", msg
+        if data.get("success") or "鸡腿" in msg:
+            return "success", msg
+        if (
+            data.get("status") in (401, 404)
+            or "请先登录" in msg
+            or "未登录" in msg
+            or "登录已过期" in msg
+            or "Cookie已失效" in msg
+            or "Cookie 已失效" in msg
+        ):
+            return "invalid", msg or "Cookie已失效"
+        if response.status_code >= 400:
+            return "fail", msg or f"HTTP {response.status_code}"
+        return "fail", msg or "签到失败"
     except Exception as e:
         return "error", str(e)
 
@@ -505,36 +562,65 @@ def print_signin_stats(stats, account_name):
     
 
 # ---------------- 主流程 ----------------
-if __name__ == "__main__":
-    solver_type = os.getenv("SOLVER_TYPE", "turnstile")
-    api_base_url = os.getenv("API_BASE_URL", "")
-    client_key = os.getenv("CLIENTT_KEY", "") 
-    ns_random = os.getenv("NS_RANDOM", "true")
+def _notify(title, message):
+    if not hadsend:
+        return
+    try:
+        send(title, message)
+    except Exception as e:
+        print(f"发送通知失败: {e}")
+
+
+def _report_success(display_user, msg, cookie):
+    print(f"账号 {display_user} 签到成功: {msg}")
+    print("正在查询签到收益统计...")
+    stats, stats_msg = get_signin_stats(cookie, 30)
+    if stats:
+        print_signin_stats(stats, display_user)
+    else:
+        print(f"统计查询失败: {stats_msg}")
+
+    notification_msg = f"账号 {display_user} 签到成功：{msg}"
+    if stats:
+        notification_msg += (
+            f"\n{stats['period']}已签到{stats['days_count']}天，"
+            f"共获得{stats['total_amount']}个鸡腿，平均{stats['average']}个/天"
+        )
+    _notify("NodeSeek 签到", notification_msg)
+
+
+def main() -> int:
+    solver_type = _get_env_str("SOLVER_TYPE", "turnstile").lower()
+    api_base_url = _get_env_str("API_BASE_URL", "")
+    # CLIENTT_KEY 是历史拼写；同时兼容正确拼写 CLIENT_KEY。
+    client_key = _get_env_str("CLIENTT_KEY", "") or _get_env_str("CLIENT_KEY", "")
+    ns_random = _get_env_str("NS_RANDOM", "true").lower()
+    if ns_random not in ("true", "false"):
+        print(f"NS_RANDOM 配置无效: {ns_random!r}，将使用 true")
+        ns_random = "true"
 
     env_type = detect_environment()
     print(f"当前运行环境: {env_type}")
-    
+
     accounts = []
 
-    # 先收集账号密码配置
-    user = os.getenv("USER")
-    password = os.getenv("PASS")
-    if user and password:
+    user = _get_env_str("USER", "")
+    password = os.getenv("PASS") or ""
+    if user and password.strip():
         accounts.append({"user": user, "password": password})
 
     index = 1
     while True:
-        user = os.getenv(f"USER{index}")
-        password = os.getenv(f"PASS{index}")
-        if user and password:
+        user = _get_env_str(f"USER{index}", "")
+        password = os.getenv(f"PASS{index}") or ""
+        if user and password.strip():
             accounts.append({"user": user, "password": password})
             index += 1
         else:
             break
-    
-    # 读取现有Cookie
+
     all_cookies = ""
-    if detect_environment() == "docker":
+    if env_type == "docker":
         print(f"Docker环境，尝试从 {COOKIE_FILE_PATH} 读取Cookie...")
         if os.path.exists(COOKIE_FILE_PATH):
             try:
@@ -546,108 +632,131 @@ if __name__ == "__main__":
         else:
             print("Cookie文件不存在，将使用空Cookie。")
     else:
-        all_cookies = os.getenv("NS_COOKIE", "")
-        
-    cookie_list = all_cookies.split("&")
-    cookie_list = [c.strip() for c in cookie_list if c.strip()]
-    
+        all_cookies = os.getenv("NS_COOKIE", "") or ""
+
+    # 文档约定同时支持 & 和换行分隔。
+    cookie_list = [
+        c.strip()
+        for c in all_cookies.replace("\r", "\n").replace("\n", "&").split("&")
+        if c.strip()
+    ]
+
     print(f"共发现 {len(accounts)} 个账户配置，{len(cookie_list)} 个现有Cookie")
-    
-    if len(accounts) == 0 and len(cookie_list) > 0:
-        for i in range(len(cookie_list)):
-            accounts.append({"user": "", "password": ""})
-    
+
     max_count = max(len(accounts), len(cookie_list))
-    
+    if max_count == 0:
+        message = "未配置任何账号或 Cookie，未执行签到"
+        print(message)
+        _notify("NodeSeek 签到失败", message)
+        return 1
+
     while len(accounts) < max_count:
         accounts.append({"user": "", "password": ""})
-    
     while len(cookie_list) < max_count:
         cookie_list.append("")
-    
+
+    failures = []
+    successes = 0
     cookies_updated = False
-    
+
     for i in range(max_count):
         account_index = i + 1
         account = accounts[i]
         user = account["user"]
         password = account["password"]
-        cookie = cookie_list[i] if i < len(cookie_list) else ""
-        
+        cookie = cookie_list[i]
         display_user = user if user else f"账号{account_index}"
-        
+
         print(f"\n==== 账号 {display_user} 开始签到 ====")
-        
+
         if cookie:
             result, msg = sign(cookie, ns_random)
         else:
             result, msg = "invalid", "无Cookie"
 
-        if result in ["success", "already"]:
-            print(f"账号 {display_user} 签到成功: {msg}")
-            
-            print("正在查询签到收益统计...")
-            stats, stats_msg = get_signin_stats(cookie, 30)
-            if stats:
-                print_signin_stats(stats, display_user)
-            else:
-                print(f"统计查询失败: {stats_msg}")
-            
-            if hadsend:
-                try:
-                    notification_msg = f"账号 {display_user} 签到成功：{msg}"
-                    if stats:
-                        notification_msg += f"\n{stats['period']}已签到{stats['days_count']}天，共获得{stats['total_amount']}个鸡腿，平均{stats['average']}个/天"
-                    send("NodeSeek 签到", notification_msg)
-                except Exception as e:
-                    print(f"发送通知失败: {e}")
+        if result in ("success", "already"):
+            successes += 1
+            _report_success(display_user, msg, cookie)
+            continue
+
+        # 只有明确判断 Cookie 失效时才重新登录。
+        # 403、网络错误、限流和服务端错误不触发验证码登录，避免浪费费用和加重风控。
+        if result != "invalid":
+            failure = f"账号 {display_user} 签到失败（{result}）：{msg}；未触发重新登录"
+            print(failure)
+            failures.append(failure)
+            continue
+
+        print(f"Cookie 无效或已失效: {msg}")
+
+        if not user or not password:
+            failure = f"账号 {display_user} Cookie 已失效，且未配置用户名或密码，无法重新登录"
+            print(failure)
+            failures.append(failure)
+            continue
+
+        if not client_key or (solver_type != "yescaptcha" and not api_base_url):
+            failure = (
+                f"账号 {display_user} Cookie 已失效，但验证码服务配置不完整"
+                "（需要 CLIENTT_KEY，turnstile 模式还需要 API_BASE_URL），无法重新登录"
+            )
+            print(failure)
+            failures.append(failure)
+            continue
+
+        print("尝试重新登录获取新Cookie...")
+        new_cookie = session_login(
+            user, password, solver_type, api_base_url, client_key
+        )
+        if not new_cookie:
+            failure = f"账号 {display_user} 登录失败，无法获取新Cookie"
+            print(failure)
+            failures.append(failure)
+            continue
+
+        print("登录成功，使用新Cookie重新签到...")
+        result, msg = sign(new_cookie, ns_random)
+        if result in ("success", "already"):
+            successes += 1
+            cookies_updated = True
+            cookie_list[i] = new_cookie
+            _report_success(display_user, msg, new_cookie)
         else:
-            print(f"签到失败或Cookie无效: {msg}")
-            
-            if user and password:
-                print("尝试重新登录获取新Cookie...")
-                new_cookie = session_login(user, password, solver_type, api_base_url, client_key)
-                if new_cookie:
-                    print("登录成功，使用新Cookie重新签到...")
-                    result, msg = sign(new_cookie, ns_random)
-                    if result in ["success", "already"]:
-                        print(f"账号 {display_user} 签到成功: {msg}")
-                        cookies_updated = True
-                        
-                        print("正在查询签到收益统计...")
-                        stats, stats_msg = get_signin_stats(new_cookie, 30)
-                        if stats:
-                            print_signin_stats(stats, display_user)
-                        else:
-                            print(f"统计查询失败: {stats_msg}")
-                        
-                        cookie_list[i] = new_cookie
-                        
-                        if hadsend:
-                            try:
-                                notification_msg = f"账号 {display_user} 签到成功：{msg}"
-                                if stats:
-                                    notification_msg += f"\n{stats['period']}已签到{stats['days_count']}天，共获得{stats['total_amount']}个鸡腿，平均{stats['average']}个/天"
-                                send("NodeSeek 签到", notification_msg)
-                            except Exception as e:
-                                print(f"发送通知失败: {e}")
-                    else:
-                        print(f"账号 {display_user} 重新签到仍然失败: {msg}")
-                else:
-                    print(f"账号 {display_user} 登录失败，无法获取新Cookie")
-                    if hadsend:
-                        try:
-                            send("NodeSeek 登录失败", f"账号 {display_user} 登录失败")
-                        except Exception as e:
-                            print(f"发送通知失败: {e}")
-            else:
-                print(f"账号 {display_user} 无法重新登录: 未配置用户名或密码")
-    
-    if cookies_updated and cookie_list:
+            failure = f"账号 {display_user} 重新登录后签到仍然失败（{result}）：{msg}"
+            print(failure)
+            failures.append(failure)
+
+    if cookies_updated:
         print("\n==== 处理完毕，保存更新后的Cookie ====")
-        all_cookies_new = "&".join([c for c in cookie_list if c.strip()])
-        try:
-            save_cookie("NS_COOKIE", all_cookies_new)
-            print("所有Cookie已成功保存")
-        except Exception as e:
-            print(f"保存Cookie变量异常: {e}")
+        if any(not c.strip() for c in cookie_list):
+            # 过滤空值后拼接会让账号与 Cookie 错位；宁可不保存并明确报错。
+            failure = "有账号的 Cookie 为空，为避免账号与 Cookie 错位，未保存更新后的 Cookie"
+            print(failure)
+            failures.append(failure)
+        else:
+            all_cookies_new = "&".join(c.strip() for c in cookie_list)
+            try:
+                saved = save_cookie("NS_COOKIE", all_cookies_new)
+            except Exception as e:
+                print(f"保存Cookie异常: {type(e).__name__}")
+                saved = False
+            if saved is False:
+                failures.append(
+                    "签到已完成，但新 Cookie 未能安全保存，下次运行可能需要重新登录"
+                )
+            elif saved is None:
+                print("Cookie 自动回写未启用；如需持久化，请配置安全的回写方式。")
+
+    if failures:
+        summary = "\n".join(failures)
+        print("\n==== 签到失败汇总 ====")
+        print(summary)
+        _notify("NodeSeek 签到失败", summary)
+        return 1
+
+    print(f"\n==== 全部 {successes} 个账号签到完成 ====")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
