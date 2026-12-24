@@ -30,6 +30,8 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
 
       - name: 安装依赖包
         run: |
@@ -59,6 +61,7 @@ jobs:
           # Cookie 是登录凭证，只能放在 Secrets，不能放在 Variables。
           NS_COOKIE: ${{ secrets.NS_COOKIE }}
           NS_RANDOM: ${{ secrets.NS_RANDOM }}
+          NS_STATS: ${{ secrets.NS_STATS }}
 
           # 验证码配置
           SOLVER_TYPE: ${{ secrets.SOLVER_TYPE }}
@@ -72,6 +75,7 @@ jobs:
 
           # 指纹配置
           NS_IMPERSONATE: ${{ secrets.NS_IMPERSONATE || 'chrome110' }}
+          NS_IMPERSONATE_FALLBACKS: ${{ secrets.NS_IMPERSONATE_FALLBACKS }}
 
           # 通知推送配置
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
