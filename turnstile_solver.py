@@ -32,6 +32,11 @@ class TurnstileSolver:
             retry_interval: 重试间隔(秒)
             timeout: 请求超时时间(秒)
         """
+        if not api_base_url or not str(api_base_url).strip():
+            raise TurnstileSolverError("未配置 API_BASE_URL")
+        if not client_key or not str(client_key).strip():
+            raise TurnstileSolverError("未配置 CLIENTT_KEY")
+        api_base_url = str(api_base_url).strip().rstrip("/")
         self.create_task_url = f"{api_base_url}/createTask"
         self.get_result_url = f"{api_base_url}/getTaskResult"
         self.client_key = client_key
@@ -93,7 +98,6 @@ class TurnstileSolver:
             
             if verbose:
                 print(f"创建任务状态码: {response.status_code}")
-                print(f"创建任务响应内容: {response.json()}")
                 
             result = response.json()
             task_id = result.get('taskId')
@@ -128,8 +132,6 @@ class TurnstileSolver:
                     
                 result_data = result_response.json()
                 
-                if verbose and not result_data.get('status') == 'completed':
-                    print(f"获取结果响应内容: {result_data}")
                     
                 # 检查任务是否完成
                 if result_data.get('status') == 'completed':
@@ -151,9 +153,6 @@ class TurnstileSolver:
                     if not token:
                         raise TurnstileSolverError("未找到验证令牌")
                     
-                    if verbose:
-                        print(f"验证令牌: {token[:30]}...{token[-10:]}")
-                        #print(token)
                         
                     return token
                 
@@ -169,24 +168,3 @@ class TurnstileSolver:
             raise TurnstileSolverError(f"请求错误: {e}")
 
 
-""" # 简单使用示例
-if __name__ == "__main__":
-    # 示例用法
-    api_base_url = "http://127.0.0.1:3000"
-    client_key = "yowiv"
-    
-    solver = TurnstileSolver(
-        api_base_url=api_base_url,
-        client_key=client_key,
-        verbose=True
-    )
-    try:
-        token = solver.solve(
-            url="https://www.nodeseek.com/signIn.html",
-            sitekey="0x4AAAAAAAaNy7leGjewpVyR",
-            action="login"
-        )
-        print("成功获取令牌！")
-        print(f"令牌: {token[:30]}...{token[-10:]}")
-    except TurnstileSolverError as e:
-        print(f"解决 Turnstile 验证码失败: {e}") """
