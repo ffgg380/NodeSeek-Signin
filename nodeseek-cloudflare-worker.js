@@ -7,7 +7,8 @@
 // CAPTCHA_API_KEY: 2captcha API密钥 (必填)
 // CAPTCHA_API_URL: 2captcha API地址 (可选，默认 https://api.2captcha.com)
 // NS_COOKIE: 已有的Cookie，多个用&分割（可选，如果提供则跳过登录）
-// BotToken: Telegram Bot Token（可选）
+// CHECKIN_SECRET: 手动触发 /checkin 的密钥（必填，请求头 x-checkin-secret）
+// BotToken: Telegram Bot Token（可选，与 ChatID 同时配置才发送通知）
 // ChatID: Telegram Chat ID（可选，用于接收通知）
 
 export default {
@@ -20,13 +21,41 @@ export default {
   }
 };
 
+function secretsMatch(provided, expected) {
+  if (!provided || !expected) {
+    return false;
+  }
+  const providedBytes = new TextEncoder().encode(provided);
+  const expectedBytes = new TextEncoder().encode(expected);
+  let difference = providedBytes.length ^ expectedBytes.length;
+  const length = Math.max(providedBytes.length, expectedBytes.length);
+  for (let i = 0; i < length; i++) {
+    difference |= (providedBytes[i] || 0) ^ (expectedBytes[i] || 0);
+  }
+  return difference === 0;
+}
+
 async function handleRequest(request, env) {
   const url = new URL(request.url);
 
   if (url.pathname === '/checkin' && request.method === 'POST') {
-    // 手动触发签到
+    // 手动触发会消耗验证码服务并发送通知，必须鉴权。
+    // 未配置密钥时直接禁用手动触发，定时任务不受影响。
+    if (!env.CHECKIN_SECRET) {
+      return new Response(JSON.stringify({ success: false, message: '手动触发未启用' }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+    if (!secretsMatch(request.headers.get('x-checkin-secret') || '', env.CHECKIN_SECRET)) {
+      return new Response(JSON.stringify({ success: false, message: '未授权' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
     const result = await performCheckin(env);
     return new Response(JSON.stringify(result), {
+      status: result.success ? 200 : 500,
       headers: { 'Content-Type': 'application/json' }
     });
   }
@@ -251,6 +280,9 @@ async function performCheckin(env) {
         } else if (signResult.needLogin) {
           console.log('Cookie 已失效，需要重新登录');
           loginAttempted = true;
+        } else {
+          // 403、网络或服务端错误不触发重新登录，并明确记为失败。
+          throw new Error(signResult.message || '签到失败');
         }
       }
 
@@ -293,7 +325,8 @@ async function performCheckin(env) {
   await sendTelegramMessage(summaryMsg, botToken, chatId);
 
   return {
-    success: results.some(r => r.success),
+    // 任一账号失败都应让手动触发和外部监控看到失败，而不是部分成功也报成功。
+    success: results.length > 0 && results.every(r => r.success),
     results: results,
     message: summaryMsg
   };
@@ -448,8 +481,8 @@ async function sign(cookie) {
  * 发送 Telegram 消息
  */
 async function sendTelegramMessage(message, botToken, chatId) {
-  if (!chatId) {
-    console.log('未配置 ChatID，跳过 Telegram 通知');
+  if (!botToken || !chatId) {
+    console.log('未同时配置 BotToken 和 ChatID，跳过 Telegram 通知');
     return;
   }
 
@@ -467,16 +500,8 @@ async function sendTelegramMessage(message, botToken, chatId) {
   const fullMessage = `执行时间: ${formattedTime}\n\n${message}`;
 
   try {
-    let url;
-    if (botToken && botToken.trim() !== '') {
-      // 使用官方 Telegram API
-      url = `https://api.telegram.org/bot${botToken}/sendMessage`;
-    } else {
-      // 使用第三方代理服务（不推荐）
-      console.log('⚠️ 未配置 BotToken，使用第三方代理服务');
-      url = `https://api.tg.090227.xyz/sendMessage`;
-    }
-
+    // 只使用官方 Telegram API，不把消息和 Chat ID 发给第三方代理。
+    const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
     const response = await fetch(url, {
       method: 'POST',
       headers: {
@@ -484,8 +509,7 @@ async function sendTelegramMessage(message, botToken, chatId) {
       },
       body: JSON.stringify({
         chat_id: chatId,
-        text: fullMessage,
-        parse_mode: 'HTML'
+        text: fullMessage
       })
     });
 
