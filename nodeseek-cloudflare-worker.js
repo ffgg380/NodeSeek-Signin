@@ -6,7 +6,8 @@
 // pass: 密码，多个密码用&分割，如：pass1&pass2（与user一一对应）
 // CAPTCHA_API_KEY: 2captcha API密钥 (必填)
 // CAPTCHA_API_URL: 2captcha API地址 (可选，默认 https://api.2captcha.com)
-// NS_COOKIE: 已有的Cookie，多个用&分割（可选，如果提供则跳过登录）
+// NS_COOKIE: 已有的Cookie，多个用&分割（可选，如果提供则跳过登录；空槽位保留以免错位）
+// NS_RANDOM: 是否随机鸡腿，true/false（可选，默认 true）
 // CHECKIN_SECRET: 手动触发 /checkin 的密钥（必填，请求头 x-checkin-secret）
 // BotToken: Telegram Bot Token（可选，与 ChatID 同时配置才发送通知）
 // ChatID: Telegram Chat ID（可选，用于接收通知）
@@ -33,6 +34,28 @@ function secretsMatch(provided, expected) {
     difference |= (providedBytes[i] || 0) ^ (expectedBytes[i] || 0);
   }
   return difference === 0;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 25000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await globalThis.fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (error && error.name === 'AbortError') {
+      throw new Error(`请求超时（${timeoutMs / 1000}秒）`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseList(value) {
+  if (!value || !value.trim()) return [];
+  const parts = value.split('&').map(v => v.trim());
+  while (parts.length && !parts[parts.length - 1]) parts.pop();
+  return parts;
 }
 
 async function handleRequest(request, env) {
@@ -72,8 +95,9 @@ async function handleScheduled(env) {
 class TwoCaptchaSolver {
   constructor(apiKey, apiBaseUrl = 'https://api.2captcha.com') {
     this.apiKey = apiKey;
-    this.createTaskUrl = `${apiBaseUrl}/createTask`;
-    this.getResultUrl = `${apiBaseUrl}/getTaskResult`;
+    const baseUrl = String(apiBaseUrl || 'https://api.2captcha.com').trim().replace(/\/+$/, '');
+    this.createTaskUrl = `${baseUrl}/createTask`;
+    this.getResultUrl = `${baseUrl}/getTaskResult`;
     this.maxRetries = 40; // 最大重试次数（2分钟）
     this.retryInterval = 3000; // 重试间隔（3秒）
   }
@@ -121,7 +145,7 @@ class TwoCaptchaSolver {
     };
 
     try {
-      const response = await fetch(this.createTaskUrl, {
+      const response = await fetchWithTimeout(this.createTaskUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
@@ -159,7 +183,7 @@ class TwoCaptchaSolver {
 
     for (let attempt = 1; attempt <= this.maxRetries; attempt++) {
       try {
-        const response = await fetch(this.getResultUrl, {
+        const response = await fetchWithTimeout(this.getResultUrl, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json'
@@ -242,12 +266,22 @@ async function performCheckin(env) {
     return { success: false, message: errorMsg };
   }
 
-  const userList = users.split('&').filter(u => u.trim());
-  const passList = passwords.split('&').filter(p => p.trim());
-  const cookieList = nsCookies.split('&').filter(c => c.trim());
+  const userList = parseList(users);
+  const passList = parseList(passwords);
+  const cookieList = parseList(nsCookies);
+  const nsRandomRaw = String(env.NS_RANDOM || 'true').trim().toLowerCase();
+  const nsRandom = nsRandomRaw === 'false' ? 'false' : 'true';
+  if (!['true', 'false'].includes(nsRandomRaw)) {
+    console.warn(`NS_RANDOM 配置无效: ${nsRandomRaw}，将使用 true`);
+  }
 
-  if (userList.length !== passList.length) {
-    const errorMsg = '❌ user 和 pass 的数量不匹配';
+  if (
+    userList.length !== passList.length ||
+    userList.some(u => !u) ||
+    passList.some(p => !p) ||
+    cookieList.length > userList.length
+  ) {
+    const errorMsg = '❌ user、pass 与 NS_COOKIE 的数量或空槽位不匹配，请检查 & 分隔配置';
     console.error(errorMsg);
     await sendTelegramMessage(errorMsg, botToken, chatId);
     return { success: false, message: errorMsg };
@@ -270,7 +304,7 @@ async function performCheckin(env) {
 
       if (cookie) {
         console.log('使用现有 Cookie 尝试签到...');
-        const signResult = await sign(cookie);
+        const signResult = await sign(cookie, nsRandom);
 
         if (signResult.success) {
           const msg = `账户${i + 1}(${user}): ✅ ${signResult.message}`;
@@ -299,7 +333,7 @@ async function performCheckin(env) {
         console.log('✅ 登录成功，开始签到...');
 
         // 使用新 Cookie 签到
-        const signResult = await sign(cookie);
+        const signResult = await sign(cookie, nsRandom);
 
         if (signResult.success) {
           const msg = `账户${i + 1}(${user}): ✅ ${signResult.message} (已重新登录)`;
@@ -356,7 +390,7 @@ async function sessionLogin(user, password, captchaApiKey, captchaApiUrl) {
       source: 'turnstile'
     };
 
-    const response = await fetch('https://www.nodeseek.com/api/account/signIn', {
+    const response = await fetchWithTimeout('https://www.nodeseek.com/api/account/signIn', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -376,17 +410,20 @@ async function sessionLogin(user, password, captchaApiKey, captchaApiUrl) {
     const data = await response.json();
 
     if (data.success) {
-      // 提取 Cookie
-      const setCookieHeaders = response.headers.get('set-cookie') || '';
-      let cookie = '';
-
-      if (setCookieHeaders) {
-        // 解析 Set-Cookie 头
-        const cookies = setCookieHeaders.split(',').map(c => {
-          const parts = c.trim().split(';');
-          return parts[0]; // 只取第一部分 (name=value)
-        }).join('; ');
-        cookie = cookies;
+      // 提取 Cookie。优先用 getSetCookie()，避免 Expires 日期中的逗号
+      // 把一个 Cookie 拆碎；旧环境再退回单个 set-cookie 头。
+      let setCookies = [];
+      if (typeof response.headers.getSetCookie === 'function') {
+        setCookies = response.headers.getSetCookie();
+      } else if (response.headers.get('set-cookie')) {
+        setCookies = [response.headers.get('set-cookie')];
+      }
+      const cookie = setCookies
+        .map(c => c.trim().split(';')[0])
+        .filter(Boolean)
+        .join('; ');
+      if (!cookie) {
+        throw new Error('登录接口返回成功，但未获得 Cookie');
       }
 
       console.log(`✅ 登录成功: ${data.message || '登录成功'}`);
@@ -411,67 +448,73 @@ async function sessionLogin(user, password, captchaApiKey, captchaApiUrl) {
 /**
  * 执行签到
  */
-async function sign(cookie) {
+async function sign(cookie, nsRandom = 'true') {
   if (!cookie) {
-    return {
-      success: false,
-      needLogin: true,
-      message: '无有效Cookie'
-    };
+    return { success: false, needLogin: true, message: '无有效Cookie' };
   }
 
   try {
-    // 生成随机数
-    const random = Math.random().toString(36).substring(2, 15);
-
-    const response = await fetch(`https://www.nodeseek.com/api/attendance?random=${random}`, {
-      method: 'POST',
-      headers: {
-        'Cookie': cookie,
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        'Accept': 'application/json, text/plain, */*',
-        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        'Origin': 'https://www.nodeseek.com',
-        'Referer': 'https://www.nodeseek.com/'
+    const random = nsRandom === 'false' ? 'false' : 'true';
+    const response = await fetchWithTimeout(
+      `https://www.nodeseek.com/api/attendance?random=${random}`,
+      {
+        method: 'POST',
+        headers: {
+          'Cookie': cookie,
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept': 'application/json, text/plain, */*',
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          'Origin': 'https://www.nodeseek.com',
+          'Referer': 'https://www.nodeseek.com/'
+        }
       }
-    });
+    );
 
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    if (response.status === 401 || response.status === 404) {
+      return { success: false, needLogin: true, message: 'Cookie已失效' };
     }
-
-    const data = await response.json();
-    const msg = data.message || '';
-
-    // 判断签到结果
-    if (msg.includes('鸡腿') || data.success) {
-      return {
-        success: true,
-        needLogin: false,
-        message: msg
-      };
-    } else if (msg.includes('已完成签到')) {
-      return {
-        success: true,
-        needLogin: false,
-        message: msg
-      };
-    } else if (data.status === 404 || msg.includes('请先登录')) {
+    if (response.status === 403 || response.status === 429 || response.status >= 500) {
+      // 403/限流/服务端错误不触发重新登录，避免浪费验证码费用。
       return {
         success: false,
-        needLogin: true,
-        message: 'Cookie已失效'
+        needLogin: false,
+        message: `签到请求失败: HTTP ${response.status}`
       };
-    } else {
-      throw new Error(msg || '签到失败');
     }
-  } catch (error) {
-    console.error(`❌ 签到失败: ${error.message}`);
+
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      return {
+        success: false,
+        needLogin: false,
+        message: `签到响应不是 JSON (HTTP ${response.status})`
+      };
+    }
+    const msg = String(data.message || '');
+
+    if (msg.includes('已完成签到') || msg.includes('已经签到')) {
+      return { success: true, needLogin: false, message: msg };
+    }
+    if (data.success || msg.includes('鸡腿')) {
+      return { success: true, needLogin: false, message: msg };
+    }
+    if (
+      data.status === 401 || data.status === 404 ||
+      msg.includes('请先登录') || msg.includes('未登录') ||
+      msg.includes('登录已过期') || msg.includes('Cookie已失效')
+    ) {
+      return { success: false, needLogin: true, message: msg || 'Cookie已失效' };
+    }
     return {
       success: false,
       needLogin: false,
-      message: error.message
+      message: msg || `签到失败 (HTTP ${response.status})`
     };
+  } catch (error) {
+    console.error(`❌ 签到失败: ${error.message}`);
+    return { success: false, needLogin: false, message: error.message };
   }
 }
 
@@ -502,7 +545,7 @@ async function sendTelegramMessage(message, botToken, chatId) {
   try {
     // 只使用官方 Telegram API，不把消息和 Chat ID 发给第三方代理。
     const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
-    const response = await fetch(url, {
+    const response = await fetchWithTimeout(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
